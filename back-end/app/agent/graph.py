@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from functools import partial
 import logging
 from typing import Optional
@@ -7,6 +8,7 @@ from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from psycopg_pool import ConnectionPool
+from sqlmodel import Session
 
 from app.agent.booking import (
     ask_booking_clarification,
@@ -41,6 +43,7 @@ def build_workflow(
     checkpointer: Optional[BaseCheckpointSaver] = None,
     *,
     scheduler: SchedulingService | None = None,
+    session_factory: Callable[[], Session] = create_session,
 ) -> CompiledStateGraph:
     """
     Pure factory that constructs and compiles the Nova Desk LangGraph workflow.
@@ -49,7 +52,7 @@ def build_workflow(
     - Tests & evaluation suites can pass `InMemorySaver()` or `None`.
     """
     if scheduler is None:
-        scheduler = SchedulingService(create_session)
+        scheduler = SchedulingService(session_factory)
     graph = StateGraph(AgentState)
 
     # ---- shared nodes ----
@@ -58,12 +61,18 @@ def build_workflow(
     graph.add_node("handle_out_of_scope", handle_out_of_scope)
 
     # ---- booking flow nodes ----
-    graph.add_node("collect_appointment_details", collect_appointment_details)
+    graph.add_node(
+        "collect_appointment_details",
+        partial(collect_appointment_details, session_factory=session_factory),
+    )
     graph.add_node("ask_booking_clarification", partial(ask_booking_clarification, scheduler=scheduler))
     graph.add_node("handle_appointment_booking", partial(handle_appointment_booking, scheduler=scheduler))
 
     # ---- unified reschedule flow nodes ----
-    graph.add_node("collect_reschedule_details", partial(collect_reschedule_details, scheduler=scheduler))
+    graph.add_node(
+        "collect_reschedule_details",
+        partial(collect_reschedule_details, scheduler=scheduler, session_factory=session_factory),
+    )
     graph.add_node("ask_reschedule_clarification", partial(ask_reschedule_clarification, scheduler=scheduler))
     graph.add_node("handle_apply_modification", partial(handle_apply_modification, scheduler=scheduler))
 

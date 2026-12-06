@@ -1,5 +1,4 @@
 from collections.abc import Callable
-from dataclasses import dataclass
 from datetime import date, time, timedelta
 import logging
 import sqlite3
@@ -67,41 +66,14 @@ def _appointment_summary(appointment: Appointment) -> AppointmentSummary:
     }
 
 
-@dataclass(frozen=True)
-class SchedulingPreview:
-    service_name: str | None
-    availability: Availability | None
-    valid_service_names: tuple[str, ...] = ()
-
-
 class SchedulingService:
     """
     Application service encapsulating all appointment scheduling, availability
-    calculation, fuzzy service matching, and ACID-compliant booking/modification.
+    calculation, catalog service lookup, and ACID-compliant booking/modification.
     """
 
     def __init__(self, session_factory: Callable[[], Session]) -> None:
         self._session_factory = session_factory
-
-    def preview(
-        self,
-        service_name: str | None,
-        appointment_date: str | None,
-        *,
-        exclude_appointment_id: str | None = None,
-    ) -> SchedulingPreview:
-        """Resolve the requested treatment and check its target date in one read scope."""
-        with self._session_factory() as session:
-            if service_name is not None:
-                match, choices = ServiceRepository(session).match_service(service_name)
-                if match is None:
-                    return SchedulingPreview(None, None, choices)
-                service_name = match.name
-
-            availability = None
-            if appointment_date is not None:
-                availability = self._available_slots(session, appointment_date, exclude_appointment_id)
-            return SchedulingPreview(service_name, availability)
 
     def check_available_slots(
         self,
@@ -255,8 +227,8 @@ class SchedulingService:
             users = UserRepository(session)
             try:
                 with atomic_transaction(session):
-                    # 1. Fuzzy-match service in catalog
-                    service, valid_names = services.match_service(service_name)
+                    # 1. Look up service in catalog
+                    service, valid_names = services.find_by_name(service_name)
                     if not service:
                         available_str = f": **{', '.join(valid_names)}**" if valid_names else ""
                         return {
@@ -444,7 +416,7 @@ class SchedulingService:
                     matched_service_id: Optional[uuid.UUID] = None
                     matched_service_name: Optional[str] = None
                     if new_service_name:
-                        service, valid_names = services.match_service(new_service_name)
+                        service, valid_names = services.find_by_name(new_service_name)
                         if not service:
                             available_str = f": **{', '.join(valid_names)}**" if valid_names else ""
                             return {

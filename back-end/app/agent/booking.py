@@ -1,7 +1,9 @@
+from collections.abc import Callable
 import logging
 from typing import Any, Literal
 
 from langchain_core.messages import AIMessage
+from sqlmodel import Session
 
 from app.agent.chat_model import LLMRegistry, clean_str, invoke_structured
 from app.agent.prompts import (
@@ -10,13 +12,15 @@ from app.agent.prompts import (
     DECLINED_SUMMARY_MESSAGE,
     MISSING_BOOKING_FIELD_PROMPTS,
     build_date_rules,
+    build_service_rules,
     llm_view,
 )
 from app.agent.scheduling_dialogue import (
     check_selected_slot,
     finish_scheduling,
-    offer_slots,
     merge_date_time,
+    merge_service,
+    offer_slots,
     resolve_confirmation,
     summary_reply,
 )
@@ -27,6 +31,7 @@ from app.agent.state import (
     get_latest_human_message,
     record_tool,
 )
+from app.repositories import ServiceRepository
 from app.schemas.agent import BookingExtraction
 from app.services.scheduling_service import SchedulingService
 from app.utils.date_utils import format_date_display, format_time_display, today_local
@@ -34,17 +39,17 @@ from app.utils.date_utils import format_date_display, format_time_display, today
 logger = logging.getLogger(__name__)
 
 _BOOKING_REQUIRED_FIELDS = ("service_name", "appointment_date", "appointment_time", "user_name", "user_email")
-_BOOKING_TEXT_FIELDS = ("service_name", "user_name", "user_email")
+_BOOKING_TEXT_FIELDS = ("user_name", "user_email")
 
 
 def _first_missing(details: dict[str, Any]) -> str | None:
     return next((field for field in _BOOKING_REQUIRED_FIELDS if not details.get(field)), None)
 
 
-def collect_appointment_details(state: AgentState) -> dict:
+def collect_appointment_details(state: AgentState, *, session_factory: Callable[[], Session]) -> dict:
     """
-    Extract booking details with a calendar-grounded LLM call, then validate every
-    value in Python and advance the final-summary confirmation state machine.
+    Extract booking details with a catalog- and calendar-grounded LLM call, then validate
+    every value in Python and advance the final-summary confirmation state machine.
     """
     existing: dict[str, Any] = dict(state.get("appointment_details", {}))
     message = get_latest_human_message(state)
@@ -57,11 +62,14 @@ def collect_appointment_details(state: AgentState) -> dict:
         BookingExtraction,
     )
     today = today_local()
+    with session_factory() as db:
+        valid_services = ServiceRepository(db).list_names()
 
     prompt = COLLECT_APPOINTMENT_DETAILS_PROMPT.format(
         current_appointment_details=llm_view(existing),
         last_ai_message=get_last_ai_message(state),
         latest_human_message=message,
+        service_rules=build_service_rules(valid_services),
         date_rules=build_date_rules(
             today,
             existing.get("appointment_date"),
@@ -76,6 +84,14 @@ def collect_appointment_details(state: AgentState) -> dict:
         if value:
             updated[key] = value
 
+    service_updates = merge_service(
+        extracted=extracted,
+        service_key="service_name",
+        valid_services=valid_services,
+        follow_up="Which treatment would you like to book?",
+    )
+    updated.update(service_updates)
+
     date_updates, time_rejected = merge_date_time(
         extracted=extracted,
         current=existing,
@@ -83,8 +99,10 @@ def collect_appointment_details(state: AgentState) -> dict:
         time_key="appointment_time",
         today=today,
     )
+    if updated.get("notice") and date_updates.get("notice"):
+        date_updates["notice"] = f"{updated['notice']}\n\n{date_updates['notice']}"
     updated.update(date_updates)
-    if time_rejected:
+    if time_rejected and not service_updates.get("notice"):
         first_missing = _first_missing(updated)
         if first_missing and first_missing != "appointment_time":
             updated["notice"] += "\n\n" + MISSING_BOOKING_FIELD_PROMPTS[first_missing]
@@ -118,7 +136,7 @@ def ask_booking_clarification(state: AgentState, *, scheduler: SchedulingService
       (prefixed by any validation notice).
     - Case 2: Another required field is missing -> show the notice, or ask for that field.
     - Case 3: All fields present but a notice exists (user declined the summary) -> show it.
-    - Case 4: All fields present -> re-verify the slot & service, then show the final summary.
+    - Case 4: All fields present -> re-verify the slot, then show the final summary.
     """
     details: dict[str, Any] = dict(state.get("appointment_details", {}))
     notice = details.pop("notice", None)
@@ -140,21 +158,10 @@ def ask_booking_clarification(state: AgentState, *, scheduler: SchedulingService
         question = notice or MISSING_BOOKING_FIELD_PROMPTS[first_missing]
         return {"messages": [AIMessage(content=question)], "appointment_details": details}
 
-    # Case 4: Final summary — re-verify the service and that the slot is still open
-    requested_service = details["service_name"]
-    preview = scheduler.preview(requested_service, details["appointment_date"])
-    if preview.availability is None:
-        valid_services = ", ".join(preview.valid_service_names)
-        details["service_name"] = None
-        message = (
-            f"I couldn't find **{requested_service}** on our treatment menu. "
-            f"Here are our available services: **{valid_services}**. Which treatment would you like to book? 🌸"
-        )
-        return {"messages": [AIMessage(content=message)], "appointment_details": details}
-    details["service_name"] = preview.service_name
-
+    # Case 4: Final summary — re-verify that the chosen slot is still open
+    availability = scheduler.check_available_slots(details["appointment_date"])
     clarification = check_selected_slot(
-        details, preview.availability, date_key="appointment_date", time_key="appointment_time"
+        details, availability, date_key="appointment_date", time_key="appointment_time"
     )
     tools = record_tool(state, "check_available_appointment_slots")
     if clarification:

@@ -1,8 +1,10 @@
+from collections.abc import Callable
 import json
 import logging
 from typing import Any, Literal
 
 from langchain_core.messages import AIMessage
+from sqlmodel import Session
 
 from app.agent.chat_model import LLMRegistry, clean_str, invoke_structured
 from app.agent.prompts import (
@@ -11,13 +13,15 @@ from app.agent.prompts import (
     DECLINED_RESCHEDULE_MESSAGE,
     RESCHEDULE_SUMMARY_TEMPLATE,
     build_date_rules,
+    build_service_rules,
     llm_view,
 )
 from app.agent.scheduling_dialogue import (
     check_selected_slot,
     finish_scheduling,
-    offer_slots,
     merge_date_time,
+    merge_service,
+    offer_slots,
     resolve_confirmation,
     summary_reply,
 )
@@ -28,6 +32,7 @@ from app.agent.state import (
     get_latest_human_message,
     record_tool,
 )
+from app.repositories import ServiceRepository
 from app.schemas.agent import RescheduleExtraction
 from app.services.scheduling_service import SchedulingService
 from app.utils.date_utils import (
@@ -50,7 +55,12 @@ def _selected_appointment(details: dict[str, Any]) -> dict[str, Any] | None:
     )
 
 
-def collect_reschedule_details(state: AgentState, *, scheduler: SchedulingService) -> dict:
+def collect_reschedule_details(
+    state: AgentState,
+    *,
+    scheduler: SchedulingService,
+    session_factory: Callable[[], Session],
+) -> dict:
     """
     Single unified node for the rescheduling flow:
     1. Extracts email, appointment selection, and requested changes (calendar-grounded dates).
@@ -70,6 +80,8 @@ def collect_reschedule_details(state: AgentState, *, scheduler: SchedulingServic
         RescheduleExtraction,
     )
     today = today_local()
+    with session_factory() as db:
+        valid_services = ServiceRepository(db).list_names()
     selected_before = _selected_appointment(existing)
     current_date = existing.get("new_appointment_date") or (
         selected_before.get("appointment_date") if selected_before else None
@@ -80,6 +92,7 @@ def collect_reschedule_details(state: AgentState, *, scheduler: SchedulingServic
         current_reschedule=llm_view(existing),
         last_ai_message=get_last_ai_message(state),
         latest_human_message=message,
+        service_rules=build_service_rules(valid_services),
         date_rules=build_date_rules(today, current_date, existing.get("offered_times")),
     )
     extracted = invoke_structured(structured_chat_model, prompt, RescheduleExtraction)
@@ -87,9 +100,13 @@ def collect_reschedule_details(state: AgentState, *, scheduler: SchedulingServic
     merged: dict[str, Any] = {**existing, "notice": None}
     tools = list(state.get("executed_tools", []))
 
-    new_service = clean_str(extracted.get("new_service_name"))
-    if new_service:
-        merged["new_service_name"] = new_service
+    service_updates = merge_service(
+        extracted=extracted,
+        service_key="new_service_name",
+        valid_services=valid_services,
+        follow_up="Which service would you like to switch to?",
+    )
+    merged.update(service_updates)
 
     # Step 2: Direct Python DB lookup whenever a new email is provided
     extracted_email = clean_str(extracted.get("user_email"))
@@ -133,6 +150,8 @@ def collect_reschedule_details(state: AgentState, *, scheduler: SchedulingServic
         today=today,
         time_reference_date=reference_date,
     )
+    if merged.get("notice") and date_updates.get("notice"):
+        date_updates["notice"] = f"{merged['notice']}\n\n{date_updates['notice']}"
     merged.update(date_updates)
     # A rejected time-only change: show the slot list for the appointment's current date
     if time_rejected and not merged.get("new_appointment_date") and reference_date:
@@ -190,7 +209,7 @@ def ask_reschedule_clarification(state: AgentState, *, scheduler: SchedulingServ
     - Case 4: New date without a time -> Show open slots (prefixed by any notice).
     - Case 5: Validation notice / declined summary -> Show it.
     - Case 6: Appointment selected, but no change specified yet -> Ask what to change.
-    - Case 7: Change complete -> Re-verify slot & service, then show the final change summary.
+    - Case 7: Change complete -> Re-verify target slot, then show the final change summary.
     """
     reschedule: dict[str, Any] = dict(state.get("reschedule_details", {}))
     selected = _selected_appointment(reschedule)
@@ -256,25 +275,16 @@ def ask_reschedule_clarification(state: AgentState, *, scheduler: SchedulingServ
         )
         return {"messages": [AIMessage(content=message)], "reschedule_details": reschedule}
 
-    # Case 7: Final change summary — re-verify service and target slot first
+    # Case 7: Final change summary — re-verify target slot if date or time is changing
     tools = list(state.get("executed_tools", []))
     target_time = reschedule.get("new_appointment_time")
     target_date = new_date or (selected["appointment_date"] if target_time else None)
-    requested_service = reschedule.get("new_service_name")
-    preview = scheduler.preview(requested_service, target_date, exclude_appointment_id=selected["appointment_id"])
-    if requested_service:
-        if preview.service_name is None:
-            reschedule["new_service_name"] = None
-            message = (
-                f"I couldn't find **{requested_service}** on our treatment menu. Here are our available services: "
-                f"**{', '.join(preview.valid_service_names)}**. Which service would you like to switch to? 🌸"
-            )
-            return {"messages": [AIMessage(content=message)], "reschedule_details": reschedule}
-        reschedule["new_service_name"] = preview.service_name
-
-    if target_date is not None and preview.availability is not None:
+    if target_date is not None:
+        availability = scheduler.check_available_slots(
+            target_date, exclude_appointment_id=selected["appointment_id"]
+        )
         clarification = check_selected_slot(
-            reschedule, preview.availability, date_key="new_appointment_date", time_key="new_appointment_time"
+            reschedule, availability, date_key="new_appointment_date", time_key="new_appointment_time"
         )
         tools = record_tool(state, "check_available_appointment_slots")
         if clarification:

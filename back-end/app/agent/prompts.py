@@ -81,6 +81,18 @@ OFFERED TIMES (HH:MM, last shown to the user): {offered_times}
 - "the earliest" / "the last one" refer to the first / last OFFERED TIME.
 """
 
+SERVICE_RESOLUTION_RULES = """
+AVAILABLE SERVICES (exact menu names):
+{services}
+
+SERVICE RULES:
+- Match the guest's requested treatment (including typos, abbreviations, or common synonyms) to ONE exact
+  name from AVAILABLE SERVICES and return that exact string.
+- If the guest asks for a treatment NOT on AVAILABLE SERVICES, or a vague category that could match
+  multiple services, return null for the service field and set `service_unclear=true`.
+- If the latest message does not request or change a treatment, return null and keep `service_unclear=false`.
+"""
+
 
 # ---------------------------------------------------------------------------
 # 4. Booking Flow Prompts
@@ -92,7 +104,7 @@ You are a data extraction assistant for a med spa booking flow.
 CURRENT BOOKING STATE: {current_appointment_details}
 LAST ASSISTANT MESSAGE: {last_ai_message}
 USER'S LATEST MESSAGE: {latest_human_message}
-{date_rules}
+{service_rules}{date_rules}
 EXTRACTION RULES:
 1. Only fill fields the user provided or changed in their LATEST message. Leave everything else
    null — existing state is merged automatically, do NOT repeat it.
@@ -127,6 +139,10 @@ DATE_UNCLEAR_MESSAGE = (
     "We take bookings up to {horizon_days} days ahead."
 )
 
+UNAVAILABLE_SERVICE_MESSAGE = (
+    "We currently only offer the following treatments: **{services}**. {follow_up} 🌸"
+)
+
 
 # ---------------------------------------------------------------------------
 # 5. Unified Rescheduling / Modification Flow Prompts
@@ -141,14 +157,14 @@ USER'S EXISTING APPOINTMENTS (if already looked up):
 CURRENT RESCHEDULE STATE: {current_reschedule}
 LAST ASSISTANT MESSAGE: {last_ai_message}
 USER'S LATEST MESSAGE: {latest_human_message}
-{date_rules}
+{service_rules}{date_rules}
 EXTRACTION RULES:
 1. EMAIL (`user_email`): Extract the user's email address if they provided one in the message.
 2. IDENTIFYING THE APPOINTMENT (`appointment_id`):
    - If the user refers to a specific appointment from EXISTING APPOINTMENTS (e.g. "Monday's appointment", "the Botox one", "the first one", "the 10am one"), copy its `appointment_id` exactly.
    - Referring to an existing appointment possessively ("Monday's appointment") is selecting WHICH appointment to modify, NOT a new date change.
 3. EXTRACTING CHANGES (`new_appointment_date`, `new_appointment_time`, `new_service_name`):
-   - For new_service_name, copy the replacement treatment as the guest wrote it, including misspellings. A treatment used only to identify an existing appointment is not a replacement.
+   - For `new_service_name`, follow SERVICE RULES to return the exact replacement treatment from AVAILABLE SERVICES (or set `service_unclear=true` if the requested replacement isn't on the menu or is ambiguous). A treatment used only to identify an existing appointment is NOT a replacement (leave `new_service_name=null` and `service_unclear=false`).
    - Only fill changes requested in the LATEST message; leave everything else null (state is merged automatically).
    - "The day after" / "a day earlier" refer to the selected appointment's current date unless a new date is already in state.
 4. CONFIRMATION: If the LAST ASSISTANT MESSAGE was a change summary asking for confirmation, set
@@ -186,6 +202,12 @@ _HIDDEN_FROM_LLM = ("notice", "offered_times", "existing_appointments", "awaitin
 
 def llm_view(details: dict[str, Any]) -> str:
     return json.dumps({k: v for k, v in details.items() if k not in _HIDDEN_FROM_LLM}, indent=2)
+
+
+def build_service_rules(service_names: tuple[str, ...]) -> str:
+    """Render the shared menu-grounded service resolution block for extraction prompts."""
+    formatted = "\n".join(f"- {name}" for name in service_names) if service_names else "(none configured)"
+    return SERVICE_RESOLUTION_RULES.format(services=formatted)
 
 
 def build_date_rules(
