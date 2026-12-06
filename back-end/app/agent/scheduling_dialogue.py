@@ -2,7 +2,7 @@ import logging
 from typing import Any
 
 from app.agent.chat_model import clean_str
-from app.agent.prompts import DATE_UNCLEAR_MESSAGE
+from app.agent.prompts import DATE_UNCLEAR_MESSAGE, UNAVAILABLE_SERVICE_MESSAGE
 from app.core.config import settings
 from app.schemas.scheduling import Availability, DaySlots, InvalidDate, SchedulingResult
 from app.utils.date_utils import (
@@ -20,6 +20,37 @@ logger = logging.getLogger(__name__)
 def _norm(value: Any) -> str:
     """Normalized comparison key so casing/whitespace echoes are not treated as changes."""
     return str(value).strip().lower() if value is not None else ""
+
+
+def merge_service(
+    *,
+    extracted: dict[str, Any],
+    service_key: str,
+    valid_services: tuple[str, ...],
+    follow_up: str,
+) -> dict[str, Any]:
+    """
+    Validate the LLM's extracted service against the catalog (exact case-insensitive match).
+    - Valid catalog match -> stores the canonical catalog name.
+    - `service_unclear=True` or an unlisted service name -> clears the service field and sets
+      a user-facing `notice` listing available treatments.
+    """
+    raw_service = clean_str(extracted.get(service_key))
+    if raw_service:
+        canonical = {name.strip().lower(): name for name in valid_services}.get(raw_service.lower())
+        if canonical is not None:
+            return {service_key: canonical}
+        logger.warning("LLM returned unknown service %r not in catalog; rejecting", raw_service)
+    elif not extracted.get("service_unclear"):
+        return {}
+
+    services_display = ", ".join(valid_services)
+    notice = (
+        UNAVAILABLE_SERVICE_MESSAGE.format(services=services_display, follow_up=follow_up)
+        if services_display
+        else f"I couldn't find that treatment on our menu. {follow_up} 🌸"
+    )
+    return {service_key: None, "notice": notice}
 
 
 def merge_date_time(

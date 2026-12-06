@@ -26,6 +26,13 @@ class SchedulingExtractionMixin(BaseModel):
     The LLM resolves dates by LOOKING THEM UP in the injected CALENDAR; Python validates.
     """
 
+    service_unclear: bool = Field(
+        default=False,
+        description=(
+            "true ONLY if the latest message asks for a treatment that is NOT on AVAILABLE SERVICES "
+            "or is too vague/ambiguous to pick one exact service from AVAILABLE SERVICES."
+        ),
+    )
     date_unclear: bool = Field(
         default=False,
         description=(
@@ -51,7 +58,10 @@ class BookingExtraction(SchedulingExtractionMixin):
 
     service_name: Optional[str] = Field(
         default=None,
-        description="Spa service the user asked for in their LATEST message, else null.",
+        description=(
+            "Exact treatment name copied from AVAILABLE SERVICES that the user asked for in their LATEST "
+            "message, else null (set service_unclear=true if they requested an unlisted or ambiguous treatment)."
+        ),
     )
     user_name: Optional[str] = Field(
         default=None,
@@ -112,5 +122,9 @@ class RescheduleExtraction(SchedulingExtractionMixin):
     )
     new_service_name: Optional[str] = Field(
         default=None,
-        description="Replacement treatment as written in the latest message. Null when a treatment only identifies the original appointment.",
+        description=(
+            "Exact replacement treatment name copied from AVAILABLE SERVICES. "
+            "Null when a treatment only identifies the original appointment or is not on AVAILABLE SERVICES "
+            "(set service_unclear=true if they asked to switch to an unlisted or ambiguous treatment)."
+        ),
     )

@@ -52,7 +52,6 @@ class Settings(BaseSettings):
     )
     LOOKAHEAD_DAYS_FOR_ALTERNATIVES: int = Field(default=7, ge=1)
     MAX_ALTERNATIVE_DAYS_RETURNED: int = Field(default=3, ge=1)
-    FUZZY_MATCH_CUTOFF: float = Field(default=0.5, ge=0.0, le=1.0)
 
     # --- Vector DB & RAG Settings ---
     PINECONE_INDEX_NAME: str = Field(default="nova-spa-faqs")

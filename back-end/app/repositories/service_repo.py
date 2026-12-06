@@ -1,10 +1,8 @@
-import difflib
 from typing import List, Optional
 
 from sqlmodel import Session
 
 from app.core.cache import service_catalog_cache
-from app.core.config import settings
 from app.models.domain import Service
 from app.repositories.base import BaseRepository
 
@@ -13,7 +11,7 @@ _CATALOG_CACHE_KEY = "all_services"
 
 class ServiceRepository(BaseRepository[Service]):
     """
-    Data access layer for spa `Service` catalog queries and fuzzy service matching.
+    Data access layer for spa `Service` catalog queries and exact service lookup.
     Uses Tier-1 TTL caching (`service_catalog_cache`) so repeated booking and
     modification turns do not hit PostgreSQL on every turn.
     """
@@ -43,28 +41,23 @@ class ServiceRepository(BaseRepository[Service]):
             service_catalog_cache.set(_CATALOG_CACHE_KEY, detached_snapshots)
         return detached_snapshots
 
+    def list_names(self) -> tuple[str, ...]:
+        """Return the canonical catalog service names (backed by the Tier-1 TTL cache)."""
+        return tuple(service.name for service in self.list_all())
+
     @staticmethod
     def invalidate_catalog_cache() -> None:
         """Clear the cached service catalog (call when services are added or modified)."""
         service_catalog_cache.clear()
 
-    def match_service(
+    def find_by_name(
         self,
         requested_service_name: str,
-        cutoff: Optional[float] = None,
     ) -> tuple[Optional[Service], tuple[str, ...]]:
-        """Return the catalog match, or the choices from the same read when it misses."""
+        """Exact case-insensitive catalog lookup; returns valid choices on a miss."""
         services = self.list_all()
-        lower_to_service = {service.name.lower(): service for service in services}
-        effective_cutoff = cutoff if cutoff is not None else settings.FUZZY_MATCH_CUTOFF
-
-        closest_matches = difflib.get_close_matches(
-            requested_service_name.strip().lower(),
-            list(lower_to_service.keys()),
-            n=1,
-            cutoff=effective_cutoff,
-        )
-        if not closest_matches:
-            return None, tuple(service.name for service in services)
-
-        return lower_to_service[closest_matches[0]], ()
+        target = requested_service_name.strip().lower()
+        for service in services:
+            if service.name.strip().lower() == target:
+                return service, ()
+        return None, tuple(service.name for service in services)
